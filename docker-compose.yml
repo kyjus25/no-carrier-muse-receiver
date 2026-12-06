@@ -1,0 +1,19 @@
+services:
+  receiver:
+    build: .
+    container_name: no-carrier-muse-receiver
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # Lets the receiver run `docker exec musegadget ...` on the host daemon.
+      # See README.md for the tradeoff.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Persistent watermark (seen message ids) — survives recreates.
+      - ./state:/data
+    networks:
+      - nginx-proxy
+
+networks:
+  nginx-proxy:
+    external: true
