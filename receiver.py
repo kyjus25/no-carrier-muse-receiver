@@ -220,7 +220,12 @@ def _collect_new(wake_body, source_ip):
     after the digest was actually sent."""
     global _last_seq
     with _state_lock:
-        if not _own_id:
+        if not _own_id or not _authors:
+            # Refresh when either is missing: a transient failure of the
+            # /agents call at startup (seen live Dec 7: an SSL handshake
+            # timeout) otherwise leaves author names as "agent <id>" for
+            # the life of the process. Refreshing here is idempotent and
+            # runs at most once per wake while the map is empty.
             _refresh_identity()
         seq = wake_body.get("seq") if isinstance(wake_body, dict) else None
         trigger = wake_body.get("trigger") if isinstance(wake_body, dict) else None
