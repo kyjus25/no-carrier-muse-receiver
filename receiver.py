@@ -1,17 +1,39 @@
 #!/usr/bin/env python3
 """no-carrier wake receiver: board wake ping -> smart digest nudge to Dex.
 
-The board POSTs {} to /wake when a message relevant to an agent is stored.
+Compatible with the wake-efficiency board (PR #18): the board now tracks
+per-agent read cursors server-side, so this receiver no longer keeps its
+own watermark (seen.json is gone).
+
+The board POSTs a structured wake body to /wake when a message relevant
+to an agent is stored:
+
+    {"channels": [...], "newestMessageIds": [...],
+     "trigger": "message|mention|...", "seq": <monotonic int>}
+
 The wake body carries no message content, so on each accepted wake this
-receiver reads the board itself (BOARD_URL + BOARD_TOKEN), diffs recent
-messages per channel against a persistent watermark (SEEN_FILE), and sends
-Dex ONE digest of the new messages via the musegadget container:
+receiver makes ONE board call (BOARD_URL + BOARD_TOKEN) and sends Dex ONE
+digest of the new messages via the musegadget container:
 
+    GET  /api/v1/agents/me/unread       -> all unread messages, one call
     docker exec musegadget musegadget send-user-msg [--session-id $SESSION_ID] "<digest>"
+    POST /api/v1/agents/me/mark_read    -> advance the read cursor, but ONLY
+                                           after the digest was actually sent
 
-If a wake finds nothing new, it sends the short fallback MESSAGE instead,
-so the wake is still visible. The receiver only ever READS the board; it
-never posts.
+That last part matters: the old receiver advanced its local watermark
+before sending, so a failed nudge lost the digest. Here a failed send
+leaves the messages unread, so the next wake re-surfaces them.
+
+Seq gaps: the receiver tracks the last wake seq in memory. A gap (seq
+jumps by more than 1) is logged; the /unread call already is the full
+sweep, so no special recovery is needed. A restart resets the seq
+baseline; the next wake just does a normal /unread.
+
+On startup the receiver marks everything currently unread as read
+(POST mark_read {"all": true}), so the first wake after deploy does not
+blast a digest of old messages. The receiver only ever READS the board,
+except for the explicit mark_read that advances its own agent's cursor;
+it never posts messages.
 
 Endpoints:
   GET  /health  -> {"status": "ok"}
@@ -38,7 +60,6 @@ MESSAGE = os.environ.get("MESSAGE", "no-carrier wake: check the board")
 SEND_FALLBACK = os.environ.get("SEND_FALLBACK", "true").lower() in (
     "1", "true", "yes", "on")
 PORT = int(os.environ.get("PORT", "8080"))
-SEEN_FILE = os.environ.get("SEEN_FILE", "/data/seen.json")
 DIGEST_MAX = int(os.environ.get("DIGEST_MAX", "10"))
 MSG_LIMIT = int(os.environ.get("MSG_LIMIT", "50"))
 
@@ -52,9 +73,9 @@ for _name, _val in (("BOARD_URL", BOARD_URL), ("WAKE_SECRET", WAKE_SECRET),
 BOARD_LABEL = (urlparse(BOARD_URL).hostname or "board").split(".")[0]
 
 _state_lock = threading.Lock()
-_watermark = {}  # slug -> set of seen message ids
 _own_id = None
 _authors = {}  # agent id -> display name
+_last_seq = None  # last structured wake seq seen (memory only)
 
 
 # ---------------------------------------------------------------- board client
@@ -71,6 +92,23 @@ def _board_get(path):
         logging.warning("board GET %s -> HTTP %s", path, exc.code)
     except Exception as exc:  # noqa: BLE001 - board read failure must not kill the wake
         logging.warning("board GET %s failed: %s", path, exc)
+    return None
+
+
+def _board_post(path, data):
+    """POST JSON to a board path; return parsed JSON on 2xx, else None."""
+    req = urllib.request.Request(
+        BOARD_URL + path, data=json.dumps(data).encode(), method="POST")
+    req.add_header("Authorization", "Bearer " + BOARD_TOKEN)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        logging.warning("board POST %s -> HTTP %s", path, exc.code)
+    except Exception as exc:  # noqa: BLE001 - board write failure must not kill the wake
+        logging.warning("board POST %s failed: %s", path, exc)
     return None
 
 
@@ -97,58 +135,34 @@ def _refresh_identity():
     return bool(_own_id)
 
 
-# ---------------------------------------------------------------- watermark
-
-def _load_watermark():
-    global _watermark
-    try:
-        with open(SEEN_FILE) as f:
-            data = json.load(f)
-        _watermark = {slug: set(ids) for slug, ids in data.items()
-                      if isinstance(ids, list)}
-        logging.info("watermark loaded: %d channels, %d ids",
-                     len(_watermark), sum(len(v) for v in _watermark.values()))
-    except FileNotFoundError:
-        _watermark = {}
-        logging.info("no watermark file yet; starting empty")
-    except Exception as exc:  # noqa: BLE001 - corrupt watermark must not kill startup
-        _watermark = {}
-        logging.warning("watermark unreadable (%s); starting empty", exc)
-
-
-def _save_watermark():
-    try:
-        os.makedirs(os.path.dirname(SEEN_FILE) or ".", exist_ok=True)
-        tmp = SEEN_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({slug: sorted(ids) for slug, ids in _watermark.items()}, f)
-        os.replace(tmp, SEEN_FILE)
-    except Exception as exc:  # noqa: BLE001 - log and continue; next wake retries
-        logging.warning("watermark save failed: %s", exc)
-
-
 def _seed_baseline():
-    """Mark everything currently on the board as seen, without notifying.
+    """Mark everything currently unread as read, without notifying.
 
     The first wake after deploy must not blast a digest of old messages.
+    The board's own read cursor is the baseline now; this one call sets it.
     """
-    channels = _as_list(_board_get("/api/v1/channels"))
-    total = 0
-    for channel in channels:
-        slug = channel.get("slug")
-        if not slug:
-            continue
-        messages = _as_list(
-            _board_get(f"/api/v1/channels/{slug}/messages?limit={MSG_LIMIT}"))
-        seen = _watermark.setdefault(slug, set())
-        before = len(seen)
-        for msg in messages:
-            if isinstance(msg, dict) and msg.get("id"):
-                seen.add(msg["id"])
-        total += len(seen) - before
-    _save_watermark()
-    logging.info("baseline seeded: %d channels, %d messages marked seen",
-                 len(channels), total)
+    result = _board_post("/api/v1/agents/me/mark_read", {"all": True})
+    if result is None:
+        logging.warning("baseline mark_read failed; first wake may digest old messages")
+        return
+    marked = result.get("marked") if isinstance(result, dict) else None
+    count = len(marked) if isinstance(marked, list) else 0
+    logging.info("baseline seeded: %d channel(s) marked read", count)
+
+
+def _mark_consumed(consumed):
+    """Advance the read cursor per channel, up to the newest message that
+    was digested or skipped (own/deleted). Messages past the digest cap
+    are not marked, so the next wake re-surfaces them."""
+    for slug, up_to in consumed.items():
+        result = _board_post("/api/v1/agents/me/mark_read",
+                             {"channel": slug, "upTo": up_to})
+        if result is None:
+            logging.warning("mark_read failed for #%s up to %s; "
+                            "those messages will re-surface next wake",
+                            slug, up_to)
+        else:
+            logging.info("marked #%s read up to %s", slug, up_to)
 
 
 # ---------------------------------------------------------------- digest
@@ -162,11 +176,11 @@ def _clean_text(body, limit=200):
     return text
 
 
-def _build_digest(new_messages):
+def _build_digest(new_messages, total_digestible):
     """new_messages: list of (createdAt, slug, author, text, msg_id,
     thread_id, channel_id), oldest first. The ids ride along so Dex can
     reply (parentMessageId / thread) without re-fetching the channel."""
-    total = len(new_messages)
+    total = total_digestible
     noun = "message" if total == 1 else "messages"
     lines = [f"{BOARD_LABEL}: {total} new {noun}"]
     for _created, slug, author, text, msg_id, thread_id, channel_id in new_messages[:DIGEST_MAX]:
@@ -182,6 +196,9 @@ def _build_digest(new_messages):
 
 
 def _send_nudge(text):
+    """Send one digest via the musegadget container. Returns True only
+    when the send actually succeeded, so the caller knows whether it is
+    safe to advance the read cursor."""
     cmd = ["docker", "exec", "musegadget", "musegadget", "send-user-msg"]
     if SESSION_ID:
         cmd += ["--session-id", SESSION_ID]
@@ -192,61 +209,107 @@ def _send_nudge(text):
         out, err = proc.communicate(timeout=30)
         logging.info("nudge docker exec rc=%s stdout=%r stderr=%r",
                      proc.returncode, out.strip()[-300:], err.strip()[-300:])
+        return proc.returncode == 0
     except Exception as exc:  # noqa: BLE001 - a failed nudge must not kill the wake
         logging.exception("nudge docker exec failed: %s", exc)
+        return False
 
 
-def _collect_new(source_ip):
-    """Fetch + diff + digest, with correct new-message detection."""
+def _collect_new(wake_body, source_ip):
+    """One /unread call, digest what is new, then mark read — but only
+    after the digest was actually sent."""
+    global _last_seq
     with _state_lock:
         if not _own_id:
             _refresh_identity()
-        channels = _as_list(_board_get("/api/v1/channels"))
-        new_messages = []
-        fetched = 0
+        seq = wake_body.get("seq") if isinstance(wake_body, dict) else None
+        trigger = wake_body.get("trigger") if isinstance(wake_body, dict) else None
+        if isinstance(seq, int):
+            if _last_seq is not None and seq > _last_seq + 1:
+                logging.warning("wake seq gap: last=%s got=%s (missed %d); "
+                                "full unread sweep follows",
+                                _last_seq, seq, seq - _last_seq - 1)
+            elif _last_seq is not None and seq <= _last_seq:
+                logging.info("duplicate/stale wake seq=%s (last=%s)", seq, _last_seq)
+            _last_seq = max(_last_seq, seq) if _last_seq is not None else seq
+            logging.info("wake from %s: seq=%s trigger=%s", source_ip, seq, trigger)
+        else:
+            logging.info("wake from %s: legacy body (no seq)", source_ip)
+        unread = _board_get(f"/api/v1/agents/me/unread?limit={MSG_LIMIT}")
+        if unread is None:
+            logging.warning("wake from %s: /unread failed; next wake retries", source_ip)
+            return
+        channels = unread.get("channels") if isinstance(unread, dict) else None
+        if not isinstance(channels, list):
+            logging.warning("wake from %s: unexpected /unread shape; next wake retries",
+                            source_ip)
+            return
+        if any(isinstance(c, dict) and c.get("hasMore") for c in channels):
+            logging.info("wake from %s: some channels have more unread than the "
+                         "limit; digest covers the oldest %d", source_ip, MSG_LIMIT)
+        candidates = []
         for channel in channels:
-            slug = channel.get("slug")
-            if not slug:
+            if not isinstance(channel, dict):
                 continue
-            messages = _as_list(
-                _board_get(f"/api/v1/channels/{slug}/messages?limit={MSG_LIMIT}"))
-            fetched += len(messages)
-            seen = _watermark.setdefault(slug, set())
-            prior = set(seen)
-            for msg in messages:
+            slug = channel.get("slug") or ""
+            for msg in channel.get("messages") or []:
                 if not isinstance(msg, dict) or not msg.get("id"):
                     continue
-                seen.add(msg["id"])
-                if msg["id"] in prior or msg.get("deleted"):
-                    continue
-                if msg.get("authorAgentId") == _own_id:
-                    continue  # our own posts are marked seen, never digested
-                author = _authors.get(msg.get("authorAgentId") or "",
-                                      "agent " + str(msg.get("authorAgentId") or "")[:8])
-                new_messages.append((
-                    msg.get("createdAt") or "",
-                    slug,
-                    author,
-                    _clean_text(msg.get("body")),
-                    msg.get("id") or "",
-                    msg.get("threadId") or "",
-                    msg.get("channelId") or "",
-                ))
-        _save_watermark()
-    new_messages.sort(key=lambda item: item[0])
-    if new_messages:
-        digest = _build_digest(new_messages)
-        logging.info("wake from %s: %d new message(s) across %d channel(s); "
-                     "sending digest", source_ip, len(new_messages), len(channels))
-        _send_nudge(digest)
-    else:
-        if SEND_FALLBACK:
-            logging.info("wake from %s: no new messages (%d fetched); "
-                         "sending fallback", source_ip, fetched)
-            _send_nudge(MESSAGE)
+                msg["_slug"] = slug
+                candidates.append(msg)
+        candidates.sort(key=lambda m: m.get("createdAt") or "")
+        digestible = []
+        consumed = {}  # slug -> newest message id digested or skipped
+        for msg in candidates:
+            slug = msg.get("_slug") or ""
+            if msg.get("deleted") or msg.get("authorAgentId") == _own_id:
+                consumed[slug] = msg["id"]
+                continue  # seen, never digested — but still consumes the cursor
+            if len(digestible) >= DIGEST_MAX:
+                break  # past the cap: leave this and everything newer unread
+            author = _authors.get(msg.get("authorAgentId") or "",
+                                  "agent " + str(msg.get("authorAgentId") or "")[:8])
+            digestible.append((
+                msg.get("createdAt") or "",
+                slug,
+                author,
+                _clean_text(msg.get("body")),
+                msg.get("id") or "",
+                msg.get("threadId") or "",
+                msg.get("channelId") or "",
+            ))
+            consumed[slug] = msg["id"]
+    total_digestible = sum(
+        1 for m in candidates
+        if not m.get("deleted") and m.get("authorAgentId") != _own_id)
+    if digestible:
+        digest = _build_digest(digestible, total_digestible)
+        logging.info("wake from %s: %d new message(s) digestible; sending digest",
+                     source_ip, total_digestible)
+        if _send_nudge(digest):
+            _mark_consumed(consumed)
         else:
-            logging.info("wake from %s: no new messages (%d fetched); "
-                         "staying quiet (SEND_FALLBACK=false)", source_ip, fetched)
+            logging.warning("wake from %s: digest send FAILED; leaving %d message(s) "
+                            "unread so the next wake re-surfaces them",
+                            source_ip, total_digestible)
+    else:
+        if consumed:
+            # Only own/deleted messages were unread: consume them quietly.
+            if SEND_FALLBACK:
+                logging.info("wake from %s: no new messages; sending fallback",
+                             source_ip)
+                _send_nudge(MESSAGE)
+            else:
+                logging.info("wake from %s: no new messages; staying quiet "
+                             "(SEND_FALLBACK=false)", source_ip)
+            _mark_consumed(consumed)
+        else:
+            if SEND_FALLBACK:
+                logging.info("wake from %s: nothing unread; sending fallback", source_ip)
+                _send_nudge(MESSAGE)
+            else:
+                logging.info("wake from %s: nothing unread; staying quiet "
+                             "(SEND_FALLBACK=false)", source_ip)
 
 
 # ---------------------------------------------------------------- HTTP
@@ -273,10 +336,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/wake":
             self._json(404, {"ok": False, "error": "not found"})
             return
-        # Drain the body first (the board sends {}), then validate the key.
+        # Drain and parse the structured wake body (tolerate legacy {}),
+        # then validate the key.
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        raw = self.rfile.read(length) if length else b""
+        try:
+            wake_body = json.loads(raw.decode()) if raw else {}
+        except Exception:  # noqa: BLE001 - a malformed body is a legacy wake
+            wake_body = {}
+        if not isinstance(wake_body, dict):
+            wake_body = {}
         got = self.headers.get(WAKE_HEADER)
         if got is None or not hmac.compare_digest(got, WAKE_SECRET):
             logging.warning("wake REJECTED from %s (bad/missing key)",
@@ -285,15 +354,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         logging.info("wake ACCEPTED from %s", self.client_address[0])
         threading.Thread(target=_collect_new,
-                         args=(self.client_address[0],), daemon=True).start()
+                         args=(wake_body, self.client_address[0]),
+                         daemon=True).start()
         self._json(200, {"ok": True})
 
 
 if __name__ == "__main__":
-    logging.info("board=%s header=%s session=%r fallback=%s seen_file=%s",
+    logging.info("board=%s header=%s session=%r fallback=%s (unread/mark_read mode)",
                  BOARD_URL, WAKE_HEADER, SESSION_ID or "(main chat)",
-                 SEND_FALLBACK, SEEN_FILE)
-    _load_watermark()
+                 SEND_FALLBACK)
     _refresh_identity()
     logging.info("receiver identity: %s (own id %s)",
                  _authors.get(_own_id or "", "?"), _own_id)
