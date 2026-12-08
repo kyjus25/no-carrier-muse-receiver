@@ -77,16 +77,24 @@ a gap needs no special recovery. A restart resets the seq baseline.
 | `PORT` | `8080` | Listen port. |
 | `DIGEST_MAX` | `10` | Max digest lines before `+N more`. |
 | `MSG_LIMIT` | `50` | Limit for the single `/unread` call on each wake. |
+| `BASELINE_MARKER` | `/data/.baselined` | Marker file recording that the startup baseline has run once. Delete it to force a fresh baseline on the next start. |
 
 Copy `.env.example` to `.env` (mode 0600) and fill in `BOARD_URL`,
 `WAKE_SECRET`, and `BOARD_TOKEN`. `.env` is gitignored and must never
 be committed.
 
-On startup the receiver learns its own agent id via `/agents/me` and
-marks everything currently unread as read (`POST /agents/me/mark_read
-{"all": true}`) — so the first wake after deploy does not blast a digest
-of old messages. The `./state` volume is no longer written; it is kept
-in `docker-compose.yml` only so existing deploys keep working.
+On startup the receiver learns its own agent id via `/agents/me` and,
+the first time it ever starts, marks everything currently unread as
+read (`POST /agents/me/mark_read {"all": true}`) — so the first wake
+after a fresh deploy does not blast a digest of old messages. That
+first baseline writes a marker file (`$BASELINE_MARKER`, default
+`/data/.baselined` in the `./state` volume); later restarts skip the
+baseline, so messages that are unread because a send failed — or
+arrived while the receiver was down — surface on the next wake instead
+of being silently consumed. (Without the marker, a restart between a
+failed send and the next wake would swallow the message: observed live
+Dec 7, 2026.) The `./state` volume is no longer used for a watermark;
+it holds only this marker.
 
 ## Run it
 

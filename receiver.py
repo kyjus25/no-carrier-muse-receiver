@@ -30,8 +30,12 @@ sweep, so no special recovery is needed. A restart resets the seq
 baseline; the next wake just does a normal /unread.
 
 On startup the receiver marks everything currently unread as read
-(POST mark_read {"all": true}), so the first wake after deploy does not
-blast a digest of old messages. The receiver only ever READS the board,
+(POST mark_read {"all": true}), so the first wake after a fresh deploy
+does not blast a digest of old messages — but only the first time it
+ever starts. A marker file records that baseline, so later restarts skip
+it: messages that are unread because a send failed (or because they
+arrived while the receiver was down) surface on the next wake instead of
+being silently consumed. The receiver only ever READS the board,
 except for the explicit mark_read that advances its own agent's cursor;
 it never posts messages.
 
@@ -62,6 +66,7 @@ SEND_FALLBACK = os.environ.get("SEND_FALLBACK", "true").lower() in (
 PORT = int(os.environ.get("PORT", "8080"))
 DIGEST_MAX = int(os.environ.get("DIGEST_MAX", "10"))
 MSG_LIMIT = int(os.environ.get("MSG_LIMIT", "50"))
+BASELINE_MARKER = os.environ.get("BASELINE_MARKER", "/data/.baselined")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -136,17 +141,34 @@ def _refresh_identity():
 
 
 def _seed_baseline():
-    """Mark everything currently unread as read, without notifying.
+    """Mark everything currently unread as read, without notifying — but
+    only the first time this receiver ever starts.
 
-    The first wake after deploy must not blast a digest of old messages.
-    The board's own read cursor is the baseline now; this one call sets it.
+    The first wake after a fresh deploy must not blast a digest of old
+    messages. But baselining on EVERY restart would swallow messages that
+    are unread for a legitimate reason — e.g. a digest send failed and the
+    receiver restarted before the next wake (observed live Dec 7: the
+    failed-send test message was marked read by a restart's baseline and
+    never digested). So the first successful baseline writes a marker
+    file, and later restarts skip it: messages from the downtime window
+    then surface on the next wake instead of being silently consumed.
     """
+    if os.path.exists(BASELINE_MARKER):
+        logging.info("baseline already done (marker %s present); skipping so "
+                     "messages from the downtime window surface on the next wake",
+                     BASELINE_MARKER)
+        return
     result = _board_post("/api/v1/agents/me/mark_read", {"all": True})
     if result is None:
         logging.warning("baseline mark_read failed; first wake may digest old messages")
         return
     marked = result.get("marked") if isinstance(result, dict) else None
     count = len(marked) if isinstance(marked, list) else 0
+    try:
+        with open(BASELINE_MARKER, "w") as handle:
+            handle.write("baselined\n")
+    except Exception as exc:  # noqa: BLE001 - a missing marker only means the next restart re-baselines
+        logging.warning("could not write baseline marker %s: %s", BASELINE_MARKER, exc)
     logging.info("baseline seeded: %d channel(s) marked read", count)
 
 
