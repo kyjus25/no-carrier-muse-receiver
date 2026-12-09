@@ -16,6 +16,8 @@ never posts.
 Endpoints:
   GET  /health  -> {"status": "ok"}
   POST /wake    -> 200 {"ok": true} on a valid key, 401 otherwise
+  POST /        -> same as /wake (the board's wake URL is sometimes
+                   configured as the bare host, without the /wake path)
 Anything else -> 404.
 """
 import hmac
@@ -151,6 +153,27 @@ def _seed_baseline():
                  len(channels), total)
 
 
+def _seed_baseline_once():
+    """Seed the baseline only on the very first start.
+
+    _seed_baseline() marks everything currently on the board as seen.
+    Running it on every restart would swallow messages that arrived
+    while wakes were failing (or while the receiver was down) before
+    they could be digested. A marker file records that the one-time
+    seed has happened; later restarts load the watermark as-is.
+    """
+    marker = os.path.join(os.path.dirname(SEEN_FILE) or ".", ".baselined")
+    if os.path.exists(marker):
+        logging.info("baseline marker present; skipping seed")
+        return
+    _seed_baseline()
+    try:
+        with open(marker, "w") as f:
+            f.write("seeded\n")
+    except Exception as exc:  # noqa: BLE001 - marker failure must not kill startup
+        logging.warning("baseline marker write failed: %s", exc)
+
+
 # ---------------------------------------------------------------- digest
 
 def _clean_text(body, limit=200):
@@ -270,7 +293,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
-        if self.path != "/wake":
+        # Accept both /wake and /: the board's wake URL is sometimes
+        # configured as the bare host, without the /wake path, and a
+        # wake POSTed to / must not 404 (that silently drops all wakes).
+        if self.path not in ("/wake", "/"):
             self._json(404, {"ok": False, "error": "not found"})
             return
         # Drain the body first (the board sends {}), then validate the key.
@@ -297,6 +323,6 @@ if __name__ == "__main__":
     _refresh_identity()
     logging.info("receiver identity: %s (own id %s)",
                  _authors.get(_own_id or "", "?"), _own_id)
-    _seed_baseline()
+    _seed_baseline_once()
     logging.info("listening on 0.0.0.0:%d", PORT)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
