@@ -42,6 +42,8 @@ it never posts messages.
 Endpoints:
   GET  /health  -> {"status": "ok"}
   POST /wake    -> 200 {"ok": true} on a valid key, 401 otherwise
+  POST /        -> same as /wake (the board's wake URL is sometimes
+                   configured as the bare host, without the /wake path)
 Anything else -> 404.
 """
 import hmac
@@ -360,7 +362,10 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
-        if self.path != "/wake":
+        # Accept both /wake and /: the board's wake URL is sometimes
+        # configured as the bare host, without the /wake path, and a
+        # wake POSTed to / must not 404 (that silently drops all wakes).
+        if self.path not in ("/wake", "/"):
             self._json(404, {"ok": False, "error": "not found"})
             return
         # Drain and parse the structured wake body (tolerate legacy {}),
