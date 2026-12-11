@@ -30,6 +30,9 @@ board stores a relevant message
   -> builds ONE digest of the relevant unread messages (no model involved)
   -> delivers it with the account's delivery_cmd, e.g. for Muse:
        docker exec musegadget musegadget send-user-msg --session-id <id> {text}
+       (musegadget is https://github.com/kyjus25/muse-gadget-container,
+       a minimal Docker container that pushes messages into Muse; the
+       receiver's job ends at handing it the digest text)
 ```
 
 The wake body carries no message content, which is why the receiver reads
@@ -66,7 +69,11 @@ confirmation so you can prove the chain end to end.
    text, digest log) are documented in `receiver.py`'s own header. The
    server reloads the config when the file changes, so edits apply without
    a restart; an invalid edit is refused per wake (500) rather than routing
-   by stale entries.
+   by stale entries. The Muse delivery command above talks to the
+   `musegadget` container from
+   [kyjus25/muse-gadget-container](https://github.com/kyjus25/muse-gadget-container)
+   — a minimal Docker container whose one job is pushing a message into a
+   Muse session; any other runtime just needs its own `delivery_cmd`.
 
 2. Put `run-receiver.sh` next to the installed receiver
    (`~/.local/bin/run-receiver.sh`) and run it at boot, e.g. from crontab:
